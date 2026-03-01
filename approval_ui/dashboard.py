@@ -1,6 +1,8 @@
+# approval_ui/dashboard.py
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+
 import streamlit as st
 
 INCIDENTS = Path("logs/incidents")
@@ -17,6 +19,7 @@ def read_json(p: Path):
     try:
         return json.loads(txt)
     except json.JSONDecodeError:
+        # File may be mid-write; treat as missing rather than crashing UI
         return None
 
 
@@ -58,22 +61,24 @@ st.divider()
 st.subheader("Incidents Queue")
 table_rows = []
 for inc in reversed(incidents):
-    table_rows.append({
-        "incident_id": inc.get("incident_id"),
-        "job_id": inc.get("job_id"),
-        "status": inc.get("status"),
-        "category": inc.get("category"),
-        "risk": inc.get("risk"),
-        "confidence": inc.get("confidence"),
-        "created_at": inc.get("created_at"),
-    })
+    table_rows.append(
+        {
+            "incident_id": inc.get("incident_id"),
+            "job_id": inc.get("job_id"),
+            "status": inc.get("status"),
+            "category": inc.get("category"),
+            "risk": inc.get("risk"),
+            "confidence": inc.get("confidence"),
+            "created_at": inc.get("created_at"),
+        }
+    )
 
 st.dataframe(table_rows, use_container_width=True, hide_index=True)
 
 selected = st.selectbox(
     "Select incident",
     [r["incident_id"] for r in table_rows],
-    key="select_incident"
+    key="select_incident",
 )
 
 inc_path = INCIDENTS / selected
@@ -81,28 +86,24 @@ failure = read_json(inc_path / "failure.json")
 diag = read_json(inc_path / "diagnosis.json")
 approval = read_json(inc_path / "approval.json")
 verification = read_json(inc_path / "verification.json")
-status = read_json(inc_path / "status.json")
+status_obj = read_json(inc_path / "status.json")
 escalation = read_json(inc_path / ESCALATION_FILE)
 
 st.divider()
 st.subheader(f"Incident Detail — {selected}")
 
 # ---- Status banner ----
-st_state = (status or {}).get("status", "UNKNOWN")
-if st_state in ("AWAITING_APPROVAL", "OPEN", "DIAGNOSING"):
+st_state = (status_obj or {}).get("status", "UNKNOWN")
+if st_state in ("AWAITING_APPROVAL", "OPEN", "DIAGNOSING", "AWAITING_ESCALATION"):
     st.warning(f"Status: {st_state}")
-elif st_state in ("AWAITING_ESCALATION",):
-    st.warning(f"Status: {st_state}")
-elif st_state in ("READY_TO_CLOSE",):
+elif st_state in ("READY_TO_CLOSE", "CLOSED"):
     st.success(f"Status: {st_state}")
 elif st_state in ("ESCALATED", "EXECUTION_FAILED"):
     st.error(f"Status: {st_state}")
-elif st_state in ("CLOSED",):
-    st.success(f"Status: {st_state}")
 else:
     st.info(f"Status: {st_state}")
 
-note = (status or {}).get("note", "")
+note = (status_obj or {}).get("note", "")
 if note:
     st.caption(note)
 
@@ -130,9 +131,10 @@ with st.expander("Record sample (raw)"):
 # ---- Diagnosis card ----
 st.write("### Diagnosis")
 recommended = (diag or {}).get("recommended_action", "")
-needs_escalation = ((status or {}).get("status") == "AWAITING_ESCALATION") or (recommended == "escalate")
+requires_escalation = (recommended == "escalate")
+already_escalated = (st_state == "ESCALATED") or bool(escalation)
 
-if needs_escalation:
+if requires_escalation:
     st.error("Automation blocked: escalation required.")
     st.write("**Reason:**", (diag or {}).get("escalation_reason", "No reason provided"))
 else:
@@ -153,7 +155,7 @@ if plan:
 with st.expander("Diagnosis (raw JSON)"):
     st.json(diag or {})
 
-# ---- Escalation section (single source of truth) ----
+# ---- Escalation section (UI writes escalation.json ONLY; controller owns status.json) ----
 st.write("### Escalation")
 
 if escalation:
@@ -166,7 +168,7 @@ if escalation:
     with st.expander("Escalation (raw JSON)"):
         st.json(escalation)
 else:
-    if needs_escalation:
+    if requires_escalation and not already_escalated:
         st.warning("This incident requires escalation. Submit to route it to the right team.")
         default_team = ((diag or {}).get("routing") or {}).get("target_team", "DATA_TEAM")
         default_priority = ((diag or {}).get("routing") or {}).get("priority", "P3")
@@ -174,31 +176,37 @@ else:
 
         teams = ["DATA_TEAM", "ETL_OWNER", "PLATFORM_TEAM", "SECURITY_TEAM"]
         prios = ["P1", "P2", "P3", "P4"]
-        reason_codes = ["AUTOMATION_NOT_ALLOWED", "NO_PLAYBOOK_MATCH", "LOW_CONFIDENCE",
-                        "HIGH_BLAST_RADIUS", "VERIFICATION_FAILED", "REPEATED_FAILURE"]
+        reason_codes = [
+            "AUTOMATION_NOT_ALLOWED",
+            "NO_PLAYBOOK_MATCH",
+            "LOW_CONFIDENCE",
+            "HIGH_BLAST_RADIUS",
+            "VERIFICATION_FAILED",
+            "REPEATED_FAILURE",
+        ]
 
         team = st.selectbox(
             "Target team",
             teams,
             index=teams.index(default_team) if default_team in teams else 0,
-            key=f"esc_team_{selected}"
+            key=f"esc_team_{selected}",
         )
         priority = st.selectbox(
             "Priority",
             prios,
             index=prios.index(default_priority) if default_priority in prios else 2,
-            key=f"esc_priority_{selected}"
+            key=f"esc_priority_{selected}",
         )
         reason_code = st.selectbox(
             "Reason code",
             reason_codes,
             index=reason_codes.index(default_reason_code) if default_reason_code in reason_codes else 1,
-            key=f"esc_reason_{selected}"
+            key=f"esc_reason_{selected}",
         )
         comment = st.text_area(
             "Escalation comment (required)",
             value=(diag or {}).get("escalation_reason", "Escalating for human investigation."),
-            key=f"esc_comment_{selected}"
+            key=f"esc_comment_{selected}",
         )
 
         if st.button("Escalate incident", type="primary", key=f"esc_btn_{selected}"):
@@ -219,16 +227,10 @@ else:
                         "confidence": (diag or {}).get("confidence"),
                         "verification": (verification or {}).get("status"),
                         "verification_reasons": (verification or {}).get("reasons", []),
-                    }
+                    },
                 }
                 write_json(inc_path / ESCALATION_FILE, obj)
-                write_json(inc_path / "status.json", {
-                    "incident_id": selected,
-                    "status": "ESCALATED",
-                    "note": f"Escalated to {team} ({priority}) reason={reason_code}",
-                    "updated_at": utc_now()
-                })
-                st.success("Escalation submitted.")
+                st.success("Escalation submitted. Controller will mark incident ESCALATED.")
                 st.rerun()
     else:
         st.info("No escalation required for this incident.")
@@ -236,7 +238,7 @@ else:
 # ---- Approval section ----
 st.write("### Approval")
 
-if needs_escalation:
+if requires_escalation:
     st.info("Approval disabled because this incident requires escalation.")
 else:
     if approval:
@@ -252,7 +254,11 @@ else:
         st.warning("No approval yet")
         approver = st.text_input("Approver", value="Komal", key=f"approver_{selected}")
         decision = st.radio("Decision", ["approve", "reject"], horizontal=True, key=f"decision_{selected}")
-        comment = st.text_area("Comment (required)", value="Approve in dev only. Require verification", key=f"comment_{selected}")
+        comment = st.text_area(
+            "Comment (required)",
+            value="Approve in dev only. Require verification",
+            key=f"comment_{selected}",
+        )
 
         if st.button("Submit approval", type="primary", key=f"approve_btn_{selected}"):
             if not comment.strip():
@@ -288,15 +294,19 @@ if verification:
     with st.expander("Verification (raw JSON)"):
         st.json(verification)
 else:
-    if needs_escalation:
-        st.info("Verification will not run because incident is escalated/awaiting escalation.")
+    if requires_escalation:
+        st.info("Verification will not run because incident requires escalation.")
     else:
         st.info("No verification yet (will run after approval).")
 
 # ---- Close incident ----
 st.write("### Close Incident")
-if status and status.get("status") == "READY_TO_CLOSE":
-    close_comment = st.text_input("Closure comment", value="Verified pass. Closing incident.", key=f"close_comment_{selected}")
+if status_obj and status_obj.get("status") == "READY_TO_CLOSE":
+    close_comment = st.text_input(
+        "Closure comment",
+        value="Verified pass. Closing incident.",
+        key=f"close_comment_{selected}",
+    )
     if st.button("Close incident", key=f"close_btn_{selected}"):
         closure = {
             "closed_at": utc_now(),
@@ -305,17 +315,21 @@ if status and status.get("status") == "READY_TO_CLOSE":
             "incident_id": selected,
         }
         write_json(inc_path / "closure.json", closure)
-        write_json(inc_path / "status.json", {
-            "incident_id": selected,
-            "status": "CLOSED",
-            "note": "Closed by human from dashboard",
-            "updated_at": utc_now()
-        })
+        # NOTE: UI may close the incident locally for demo. Controller could also promote this.
+        write_json(
+            inc_path / "status.json",
+            {
+                "incident_id": selected,
+                "status": "CLOSED",
+                "note": "Closed by human from dashboard",
+                "updated_at": utc_now(),
+            },
+        )
         st.success("Closed. Refresh list.")
         st.rerun()
-elif status and status.get("status") == "CLOSED":
+elif status_obj and status_obj.get("status") == "CLOSED":
     st.success("Incident is CLOSED ✅")
-elif status and status.get("status") == "ESCALATED":
+elif status_obj and status_obj.get("status") == "ESCALATED":
     st.error("Incident is ESCALATED — closure must happen in external workflow (ticket/on-call).")
 else:
     st.info("Not ready to close yet (verification must pass).")

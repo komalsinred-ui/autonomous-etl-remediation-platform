@@ -1,3 +1,4 @@
+# controller/controller.py
 import json
 import shutil
 import time
@@ -124,7 +125,6 @@ def ingest_latest_failure_into_incident(idx: dict) -> str | None:
     inc_path.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(LATEST_FAILURE, inc_path / "failure.json")
-
     set_status(inc_id, "OPEN", "Failure ingested; awaiting diagnosis")
 
     idx["incidents"].append(
@@ -173,7 +173,6 @@ def maybe_run_diagnosis(idx: dict, inc_id: str):
     run_module("agent.diagnose")
 
     if not LATEST_DIAG.exists():
-        # if diagnose didn't write, keep as diagnosing (or open) and retry next cycle
         set_status(inc_id, "OPEN", "Diagnosis did not produce output; will retry")
         return
 
@@ -185,11 +184,7 @@ def maybe_run_diagnosis(idx: dict, inc_id: str):
     if recommended == "escalate":
         set_status(inc_id, "AWAITING_ESCALATION", "Diagnosis requires escalation; waiting human escalation")
     else:
-        diag = read_json(inc_path / "diagnosis.json") or {}
-        if diag.get("recommended_action") == "escalate":
-            set_status(inc_id, "AWAITING_ESCALATION", "Diagnosis requires escalation (no safe remediation).")
-        else:
-            set_status(inc_id, "AWAITING_APPROVAL", "Diagnosis ready; waiting human approval")
+        set_status(inc_id, "AWAITING_APPROVAL", "Diagnosis ready; waiting human approval")
 
     refresh_incident_summary(idx, inc_id)
 
@@ -202,7 +197,11 @@ def maybe_promote_escalation(idx: dict, inc_id: str):
     esc = read_json(inc_path / "escalation.json")
     if not esc:
         return
-    set_status(inc_id, "ESCALATED", "Escalated by human; handoff to on-call / ticketing")
+
+    # Promote once
+    if get_status(inc_id) != "ESCALATED":
+        set_status(inc_id, "ESCALATED", "Escalated by human; handoff to on-call / ticketing")
+
     refresh_incident_summary(idx, inc_id)
 
 
@@ -217,7 +216,6 @@ def maybe_run_execution_and_verification(idx: dict, inc_id: str):
     If approved, run execute_fix and verify. DO NOT run for escalation-required incidents.
     """
     if incident_requires_escalation(inc_id):
-        # Never run auto-fix for escalation-required incidents
         return
 
     inc_path = incident_dir(inc_id)
@@ -229,7 +227,6 @@ def maybe_run_execution_and_verification(idx: dict, inc_id: str):
     if not (inc_path / "execution.json").exists():
         set_status(inc_id, "EXECUTING", "Running execution workflow")
 
-        # Sync approval+diagnosis into legacy locations for execute_fix
         shutil.copy2(inc_path / "approval.json", LATEST_APPROVAL)
         shutil.copy2(inc_path / "diagnosis.json", LATEST_DIAG)
 
@@ -260,7 +257,6 @@ def maybe_run_execution_and_verification(idx: dict, inc_id: str):
     if ver and ver.get("status") == "pass":
         set_status(inc_id, "READY_TO_CLOSE", "Verification passed; human can close")
     else:
-        # Keep it actionable: not escalated yet, waiting for human escalation action
         reasons = (ver or {}).get("reasons", [])
         note = "Verification failed; escalation required."
         if reasons:
@@ -272,7 +268,6 @@ def maybe_run_execution_and_verification(idx: dict, inc_id: str):
 
 def main():
     INCIDENTS.mkdir(parents=True, exist_ok=True)
-    idx = load_index()
 
     print("Controller started. Polling for failures...")
 
@@ -290,18 +285,22 @@ def main():
 
             status = get_status(inc_id)
 
-            # 1) If diagnosis not present, run it
+            # 0) Promote escalation if file exists (works even if status isn't AWAITING_ESCALATION)
+            if status not in {"CLOSED"}:
+                maybe_promote_escalation(idx, inc_id)
+                status = get_status(inc_id)
+
+            # 1) If escalated or closed, do nothing else
+            if status in {"ESCALATED", "CLOSED"}:
+                continue
+
+            # 2) If diagnosis not present, run it
             if status in {"OPEN", "DIAGNOSING"}:
                 maybe_run_diagnosis(idx, inc_id)
                 status = get_status(inc_id)
 
-            # 2) If awaiting escalation, check if human escalated
+            # 3) If awaiting escalation, stop here (wait for human escalation.json)
             if status in {"AWAITING_ESCALATION"}:
-                maybe_promote_escalation(idx, inc_id)
-                continue
-
-            # 3) If already escalated or closed, do nothing
-            if status in {"ESCALATED", "CLOSED"}:
                 continue
 
             # 4) If awaiting approval or mid-run, try execute+verify
